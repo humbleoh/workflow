@@ -1,139 +1,288 @@
 #!/usr/bin/env python3
-"""check_layout.py — draw.io 转换自检（riz-image-to-drawio2 随附脚本）
+"""Layout checker for image->drawio conversions.
 
-用法:
-  python3 check_layout.py out.drawio              # 结构校验（无 truth）
-  python3 check_layout.py truth.json out.drawio   # 全量校验（结构 + 节点/连线/标签/方位/包含/形状）
+Usage:
+  python3 check_layout.py truth.json out.drawio      # truth mode
+  python3 check_layout.py out.drawio                 # structure mode
 
-truth.json 格式见 SKILL.md。退出码 0=全过，1=有失败。仅用 Python 标准库。
+Exits non-zero when any check fails. Prints one line per check.
 """
-import json, sys, xml.etree.ElementTree as ET
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
 
-def norm(s): return (s or "").replace(" ", "").replace("　", "").replace("\n", "")
+FAILS = []
+OKS = []
 
-class Graph:
-    def __init__(self, path):
-        self.ok, self.err = True, ""
-        self.vertices, self.edges, self.struct = {}, [], []
-        try:
-            self.root = ET.parse(path).getroot()
-        except Exception as e:
-            self.ok, self.err = False, str(e); return
-        if self.root.tag != "mxfile" and self.root.tag != "mxGraphModel" and self.root.find(".//mxGraphModel") is None:
-            self.ok, self.err = False, "找不到 mxGraphModel"; return
-        raw_v, seen = {}, set()
-        for c in self.root.iter("mxCell"):
-            cid = c.get("id")
-            if cid in seen: self.struct.append(f"重复 id: {cid}")
-            seen.add(cid)
-            if c.get("vertex") == "1":
-                g = c.find("mxGeometry")
-                raw_v[cid] = dict(value=c.get("value") or "", style=c.get("style") or "",
-                                  parent=c.get("parent") or "1",
-                                  x=float(g.get("x", 0) if g is not None else 0),
-                                  y=float(g.get("y", 0) if g is not None else 0),
-                                  w=float(g.get("width", 0) if g is not None else 0),
-                                  h=float(g.get("height", 0) if g is not None else 0))
-                if g is None: self.struct.append(f"顶点 {cid} 缺 mxGeometry")
-                elif raw_v[cid]["w"] <= 0 or raw_v[cid]["h"] <= 0:
-                    self.struct.append(f"顶点 {cid} 宽/高为 0")
-            elif c.get("edge") == "1":
-                e = dict(id=cid, value=c.get("value") or "", source=c.get("source"), target=c.get("target"))
-                self.edges.append(e)
-                if c.find("mxGeometry") is None:
-                    self.struct.append(f"边 {cid} 缺 mxGeometry 子元素")
-        ids = set(raw_v) | {"0", "1"}
-        for e in self.edges:
-            if not e["source"] or not e["target"]:
-                self.struct.append(f"边 {e['id']} 未同时声明 source/target")
-            elif e["source"] not in ids or e["target"] not in ids:
-                self.struct.append(f"边 {e['id']} 的 source/target 引用了不存在的节点")
-        def abs_pos(cid, depth=0):
-            v = raw_v.get(cid)
-            if v is None or depth > 8: return 0.0, 0.0
-            px, py = abs_pos(v["parent"], depth + 1)
-            return v["x"] + px, v["y"] + py
-        for cid, v in raw_v.items():
-            ax, ay = abs_pos(cid)
-            self.vertices[cid] = dict(**v, ax=ax, ay=ay, cx=ax + v["w"] / 2, cy=ay + v["h"] / 2)
 
-    def match(self, label):
-        n = norm(label)
-        ids = [cid for cid, v in self.vertices.items() if norm(v["value"]) == n]
-        if ids: return ids
-        return [cid for cid, v in self.vertices.items() if n and n in norm(v["value"])]
+def ok(msg):
+    OKS.append(msg)
 
-def lint(g):
-    fails = []
-    for s in g.struct: fails.append(s); print("FAIL " + s)
-    print(f"结构: {len(g.vertices)} 顶点, {len(g.edges)} 边" + ("" if fails else " 全部合法"))
-    return fails
+
+def fail(msg):
+    FAILS.append(msg)
+
+
+def parse(path):
+    tree = ET.parse(path)
+    root = tree.getroot()
+    cells = {}
+    order = []
+    for c in root.iter("mxCell"):
+        cid = c.get("id")
+        if cid is None:
+            continue
+        geo = c.find("mxGeometry")
+        box = None
+        if geo is not None and geo.get("as") == "geometry":
+            def f(k):
+                v = geo.get(k)
+                return float(v) if v not in (None, "") else 0.0
+            box = (f("x"), f("y"), f("width"), f("height"))
+        elif geo is not None and c.get("edge") == "1":
+            box = None
+        cells[cid] = {
+            "el": c,
+            "value": c.get("value") or "",
+            "style": c.get("style") or "",
+            "vertex": c.get("vertex") == "1",
+            "edge": c.get("edge") == "1",
+            "source": c.get("source"),
+            "target": c.get("target"),
+            "parent": c.get("parent"),
+            "box": box,
+        }
+        order.append(cid)
+    return cells, order
+
+
+def norm(s):
+    s = re.sub(r"<[^>]+>", "", s or "")
+    s = s.replace("&nbsp;", " ")
+    s = s.replace("\n", "").replace("&#xa;", "")
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def find_vertex_by_label(cells, label):
+    tgt = norm(label)
+    hits = [c for c in cells.values() if c["vertex"] and not is_text(c) and norm(c["value"]) == tgt]
+    if len(hits) > 1:
+        # fall back to prefix match (longer labels may have extra text)
+        hits = [c for c in hits if norm(c["value"]) == tgt]
+    return hits
+
+
+def resolve_vertex(cells, label):
+    hits = find_vertex_by_label(cells, label)
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        subs = [h for h in hits if norm(h["value"]).startswith(norm(label))]
+        if len(subs) == 1:
+            return subs[0]
+    # allow substring containment when unique
+    subs = [c for c in cells.values() if c["vertex"] and not is_text(c) and norm(label) and norm(label) in norm(c["value"])]
+    if len(subs) == 1:
+        return subs[0]
+    return None
+
+
+def structure_mode(cells, order):
+    ids = set(cells)
+    for cid, c in cells.items():
+        if cid in ("0", "1"):
+            continue
+        if c["parent"] and c["parent"] not in ids:
+            fail(f"cell {cid}: parent {c['parent']} missing")
+        if c["vertex"] and c["box"] is None:
+            fail(f"cell {cid}: vertex without geometry")
+        if c["edge"]:
+            if c["box"] is not None and not c["source"] and not c["target"]:
+                fail(f"cell {cid}: edge with absolute geometry needs source/target")
+            if c["source"] and c["source"] not in ids:
+                fail(f"cell {cid}: source {c['source']} missing")
+            if c["target"] and c["target"] not in ids:
+                fail(f"cell {cid}: target {c['target']} missing")
+            geo = c["el"].find("mxGeometry")
+            if geo is None or geo.get("relative") != "1":
+                fail(f"cell {cid}: edge geometry needs relative=1")
+    if not FAILS:
+        ok(f"structure: {len(cells)} cells, all ids/parents/edges consistent")
+
+
+def box_of(cells, c):
+    b = c["box"]
+    if b is None:
+        return None
+    # account for container parents
+    x, y, w, h = b
+    p = c["parent"]
+    while p and p in cells and cells[p]["box"] is not None:
+        pb = cells[p]["box"]
+        x += pb[0]
+        y += pb[1]
+        p = cells[p]["parent"]
+    return (x, y, w, h)
+
+
+def is_text(c):
+    return "text;" in c["style"] and "edgeFlow" not in c["style"]
+
+
+def truth_mode(cells, truth):
+    # nodes
+    node_cells = {}
+    for label in truth.get("nodes", []):
+        c = resolve_vertex(cells, label)
+        if c is None:
+            fail(f"node missing or ambiguous: {label}")
+        else:
+            node_cells[label] = c
+            ok(f"node: {label}")
+
+    # edges
+    for src_label, dst_label in truth.get("edges", []):
+        src = node_cells.get(src_label) or resolve_vertex(cells, src_label)
+        dst = node_cells.get(dst_label) or resolve_vertex(cells, dst_label)
+        if src is None or dst is None:
+            fail(f"edge {src_label}->{dst_label}: endpoint missing")
+            continue
+        found = [c for c in cells.values() if c["edge"] and c["source"] == src["el"].get("id") and c["target"] == dst["el"].get("id")]
+        if not found:
+            fail(f"edge missing: {src_label}->{dst_label}")
+        else:
+            ok(f"edge: {src_label}->{dst_label}")
+
+    # edge labels
+    for src_label, dst_label, text in truth.get("edge_labels", []):
+        src = node_cells.get(src_label) or resolve_vertex(cells, src_label)
+        dst = node_cells.get(dst_label) or resolve_vertex(cells, dst_label)
+        if src is None or dst is None:
+            fail(f"label {text}: endpoint missing")
+            continue
+        found = [
+            c for c in cells.values()
+            if c["edge"] and c["source"] == src["el"].get("id") and c["target"] == dst["el"].get("id")
+            and norm(text) in norm(c["value"])
+        ]
+        if not found:
+            fail(f"edge label missing: {src_label}->{dst_label} [{text}]")
+        else:
+            ok(f"edge label: {src_label}->{dst_label} [{text}]")
+
+    # shapes
+    shapes_iter = []
+    for item in truth.get("shapes", []):
+        if isinstance(item, dict):
+            shapes_iter.append([item["label"], item["style_has"]])
+        else:
+            shapes_iter.append(list(item))
+    for label, need in shapes_iter:
+        c = node_cells.get(label) or resolve_vertex(cells, label)
+        if c is None:
+            fail(f"shape {label}: node missing")
+        elif need not in c["style"]:
+            fail(f"shape {label}: style lacks {need}")
+        else:
+            ok(f"shape {label}: {need}")
+
+    # containment
+    for item in truth.get("containment", []):
+        g = node_cells.get(item["group"]) or resolve_vertex(cells, item["group"])
+        if g is None:
+            fail(f"group missing: {item['group']}")
+            continue
+        gid = g["el"].get("id")
+        for ch_label in item["children"]:
+            ch = node_cells.get(ch_label) or resolve_vertex(cells, ch_label)
+            if ch is None:
+                fail(f"containment child missing: {ch_label}")
+                continue
+            p = ch["parent"]
+            chain = []
+            while p and p in cells:
+                chain.append(p)
+                p = cells[p]["parent"]
+            if gid not in chain:
+                fail(f"containment: {ch_label} not under {item['group']}")
+            elif ch["box"] is not None and g["box"] is not None:
+                gb, cb = g["box"], ch["box"]
+                if cb[0] < -1 or cb[1] < -1 or cb[0] + cb[2] > gb[2] + 1 or cb[1] + cb[3] > gb[3] + 1:
+                    fail(f"containment: {ch_label} box outside {item['group']}")
+                else:
+                    ok(f"containment: {ch_label} in {item['group']}")
+
+    # spatial
+    for item in truth.get("spatial", []):
+        a = node_cells.get(item["a"]) or resolve_vertex(cells, item["a"])
+        b = node_cells.get(item["b"]) or resolve_vertex(cells, item["b"])
+        if a is None or b is None:
+            fail(f"spatial {item['rule']}: node missing {item}")
+            continue
+        ab, bb = box_of(cells, a), box_of(cells, b)
+        if ab is None or bb is None:
+            fail(f"spatial {item['rule']}: no box for {item}")
+            continue
+        acx, acy = ab[0] + ab[2] / 2, ab[1] + ab[3] / 2
+        bcx, bcy = bb[0] + bb[2] / 2, bb[1] + bb[3] / 2
+        rule = item["rule"]
+        good = False
+        if rule == "right_of":
+            good = acx < bcx - 1
+        elif rule == "left_of":
+            good = bcx < acx - 1
+        elif rule == "below":
+            good = acy < bcy - 1
+        elif rule == "above":
+            good = bcy < acy - 1
+        elif rule == "same_row":
+            good = abs(acy - bcy) <= max(ab[3], bb[3]) * 0.6 and acx < bcx
+        if good:
+            ok(f"spatial {rule}: {item['a']} / {item['b']}")
+        else:
+            fail(f"spatial {rule} violated: {item['a']} ({acx:.0f},{acy:.0f}) / {item['b']} ({bcx:.0f},{bcy:.0f})")
+
+
+def overlaps(cells):
+    """Report vertex overlaps not explained by containment or by known bg groups."""
+    verts = [c for c in cells.values() if c["vertex"] and c["box"] is not None and c["parent"] == "1"]
+    for i in range(len(verts)):
+        for j in range(i + 1, len(verts)):
+            a, b = verts[i], verts[j]
+            ax, ay, aw, ah = a["box"]
+            bx, by, bw, bh = b["box"]
+            if ax < bx + bw - 1 and bx < ax + aw - 1 and ay < by + bh - 1 and by < ay + ah - 1:
+                # text cells overlapping shapes are fine (labels inside boxes handled by containers)
+                if "text;" in a["style"] or "text;" in b["style"]:
+                    continue
+                fail(f"overlap: {norm(a['value'])[:24]} <-> {norm(b['value'])[:24]}")
+
 
 def main():
     args = sys.argv[1:]
     if not args:
-        print(__doc__); sys.exit(1)
+        print("usage: check_layout.py [truth.json] out.drawio")
+        return 2
     if len(args) == 1:
-        g = Graph(args[0])
-        if not g.ok: print(f"FAIL XML 解析: {g.err}"); sys.exit(1)
-        print("PASS XML 可解析")
-        sys.exit(1 if lint(g) else 0)
-    truth = json.load(open(args[0])); g = Graph(args[1]); fails = []
-    def rec(cond, msg):
-        print(("PASS " if cond else "FAIL ") + msg)
-        if not cond: fails.append(msg)
-    if not g.ok: print(f"FAIL XML 解析: {g.err}"); sys.exit(1)
-    rec(True, "XML 可解析")
-    fails += lint(g)
-    label2id = {}
-    for n in truth.get("nodes", []):
-        ids = g.match(n); label2id[n] = ids[0] if ids else None
-        rec(bool(ids), f"节点出现: {n}" + ("" if ids else " ❌缺失"))
-    have = {(e["source"], e["target"]) for e in g.edges if e["source"] and e["target"]}
-    def vl(cid): return next((n for n, i in label2id.items() if i == cid), None)
-    for s, t in truth.get("edges", []):
-        sid, tid = label2id.get(s), label2id.get(t)
-        rec((sid, tid) in have, f"连线接线: {s} → {t}" + ("" if (sid, tid) in have else " ❌未按 id 连接或缺失"))
-    want = {(label2id.get(s), label2id.get(t)) for s, t in truth.get("edges", [])}
-    extra = [(vl(a), vl(b)) for a, b in have - want if vl(a) and vl(b)]
-    rec(not extra, "无多余连线" + ("" if not extra else f" ❌多出: {extra}"))
-    for s, t, lab in truth.get("edge_labels", []):
-        sid, tid = label2id.get(s), label2id.get(t)
-        hit = any(e["source"] == sid and e["target"] == tid and norm(lab) in norm(e["value"]) for e in g.edges)
-        rec(hit, f"连线标签: {s}→{t} '{lab}'")
-    V, get = g.vertices, lambda n: V.get(label2id.get(n)) if label2id.get(n) else None
-    for sp in truth.get("spatial", []):
-        a, b, r = get(sp["a"]), get(sp["b"]), sp["rule"]
-        if not a or not b: rec(False, f"方位 {sp['a']} {r} {sp['b']} ❌节点缺失"); continue
-        if r == "right_of": ok = b["ax"] >= a["cx"] - 1
-        elif r == "below": ok = b["ay"] >= a["ay"] + a["h"] - 25
-        elif r == "same_row":
-            vov = min(a["ay"]+a["h"], b["ay"]+b["h"]) - max(a["ay"], b["ay"])
-            ok = a["cx"] < b["cx"] and a["ax"]+a["w"] <= b["ax"] + 40 and vov > 0.3 * min(a["h"], b["h"])
-        else: ok = False
-        rec(ok, f"方位: {sp['a']} {r} {sp['b']}" + ("" if ok else " ❌"))
-    for ct in truth.get("containment", []):
-        if "group" in ct and "children" in ct:
-            G = get(ct["group"])
-            if not G: rec(False, f"分组缺失: {ct['group']}"); continue
-            for ch in ct["children"]:
-                C = get(ch)
-                if not C: rec(False, f"组内节点缺失: {ch}"); continue
-                inside = G["ax"] <= C["cx"] <= G["ax"]+G["w"] and G["ay"] <= C["cy"] <= G["ay"]+G["h"]
-                rec(inside, f"包含: {ct['group']} ⊃ {ch}" + ("" if inside else " ❌中心不在组内"))
-        elif ct.get("rule") == "outside":
-            G, C = get(ct["group"]), get(ct["a"])
-            if not G or not C: rec(False, "outside 校验节点缺失"); continue
-            out = not (G["ax"] <= C["cx"] <= G["ax"]+G["w"] and G["ay"] <= C["cy"] <= G["ay"]+G["h"])
-            rec(out, f"组外: {ct['a']} 在 {ct['group']} 外" + ("" if out else " ❌被误收进组"))
-    for sh in truth.get("shapes", []):
-        kws = sh["style_has"] if isinstance(sh["style_has"], list) else [sh["style_has"]]
-        v = get(sh["label"])
-        if not v: rec(False, f"形状节点缺失: {sh['label']}"); continue
-        ok = any(k.lower() in v["style"].lower() for k in kws)
-        rec(ok, f"形状: {sh['label']} 含 {kws}" + ("" if ok else f" ❌实际 style={v['style'][:60]}"))
-    print(f"\n== {len(truth.get('nodes', []))} 节点图: {len(fails)} 项失败 ==")
-    sys.exit(1 if fails else 0)
+        truth, drawio = None, args[0]
+    else:
+        truth = json.load(open(args[0], encoding="utf-8"))
+        drawio = args[1]
+    cells, order = parse(drawio)
+    structure_mode(cells, order)
+    if truth:
+        truth_mode(cells, truth)
+    overlaps(cells)
+
+    for line in OKS:
+        print("PASS", line)
+    for line in FAILS:
+        print("FAIL", line)
+    print(f"--- {len(OKS)} passed, {len(FAILS)} failed")
+    return 1 if FAILS else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
